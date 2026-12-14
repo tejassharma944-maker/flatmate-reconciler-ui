@@ -1,0 +1,722 @@
+import { useEffect, useState } from 'react';
+import Tesseract from 'tesseract.js';
+import {
+  Camera,
+  CheckCircle2,
+  Droplets,
+  Home,
+  IndianRupee,
+  Receipt,
+  RefreshCw,
+  Send,
+  UserPlus,
+  Users
+} from 'lucide-react';
+
+const API_ROOT = import.meta.env.VITE_API_URL || 'http://localhost:8080/api/flats';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('settle');
+  const [flats, setFlats] = useState([]);
+  const [selectedFlatId, setSelectedFlatId] = useState(1);
+
+  const [members, setMembers] = useState([]);
+  const [expenses, setExpenses] = useState([]);
+  const [settlements, setSettlements] = useState([]);
+  const [chores, setChores] = useState([]);
+
+  // Add Expense Form State
+  const [title, setTitle] = useState('');
+  const [amountRupees, setAmountRupees] = useState('');
+  const [paidByMemberId, setPaidByMemberId] = useState('');
+  const [utrReference, setUtrReference] = useState('');
+  const [excludeVegetarians, setExcludeVegetarians] = useState(false);
+
+  // Add Roommate & Flat Form State
+  const [memberName, setMemberName] = useState('');
+  const [memberUpi, setMemberUpi] = useState('');
+  const [memberDiet, setMemberDiet] = useState('VEG');
+  const [newFlatName, setNewFlatName] = useState('');
+  const [joinCode, setJoinCode] = useState('');
+
+  // Add Chore State
+  const [newChoreTitle, setNewChoreTitle] = useState('');
+
+  // OCR & Status State
+  const [ocrStatus, setOcrStatus] = useState('');
+  const [rawOcrText, setRawOcrText] = useState('');
+  const [message, setMessage] = useState({ type: '', text: '' });
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadFlats = async () => {
+    try {
+      const res = await fetch(API_ROOT);
+      const data = await res.json();
+      setFlats(data);
+      if (data.length > 0 && !data.some((f) => f.id === selectedFlatId)) {
+        setSelectedFlatId(data[0].id);
+      }
+    } catch {
+      // Handled by loadFlatData
+    }
+  };
+
+  const loadFlatData = async (flatId = selectedFlatId) => {
+    try {
+      const [membersRes, expensesRes, settlementsRes, choresRes] = await Promise.all([
+        fetch(`${API_ROOT}/${flatId}/members`),
+        fetch(`${API_ROOT}/${flatId}/expenses`),
+        fetch(`${API_ROOT}/${flatId}/settlements`),
+        fetch(`${API_ROOT}/${flatId}/chores`)
+      ]);
+
+      const membersData = await membersRes.json();
+      const expensesData = await expensesRes.json();
+      const settlementsData = await settlementsRes.json();
+      const choresData = await choresRes.json();
+
+      setMembers(membersData);
+      setExpenses(expensesData);
+      setSettlements(settlementsData);
+      setChores(choresData);
+
+      if (membersData.length > 0) {
+        setPaidByMemberId(String(membersData[0].id));
+      } else {
+        setPaidByMemberId('');
+      }
+    } catch {
+      setMessage({
+        type: 'error',
+        text: 'Cannot reach Spring Boot backend. Check that your server is running.'
+      });
+    }
+  };
+
+  useEffect(() => {
+    loadFlats();
+  }, []);
+
+  useEffect(() => {
+    if (selectedFlatId) {
+      loadFlatData(selectedFlatId);
+    }
+  }, [selectedFlatId]);
+
+  // 1. Upscale 2x + gentle grayscale
+  const preprocessImage = (file) => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = 2;
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = img.width * scale;
+        canvas.height = img.height * scale;
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imageData.data;
+        for (let i = 0, n = data.length; i < n; i += 4) {
+          const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          data[i] = gray;
+          data[i + 1] = gray;
+          data[i + 2] = gray;
+        }
+        ctx.putImageData(imageData, 0, 0);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.src = URL.createObjectURL(file);
+    });
+  };
+
+  const wordsToNumber = (wordsStr) => {
+    const ones = {
+      zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+      ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+      seventeen: 17, eighteen: 18, nineteen: 19
+    };
+    const tens = {
+      twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90
+    };
+
+    let total = 0;
+    let current = 0;
+    const tokens = wordsStr.toLowerCase().replace(/[^a-z\s]/g, '').split(/\s+/);
+
+    for (const word of tokens) {
+      if (ones[word] !== undefined) current += ones[word];
+      else if (tens[word] !== undefined) current += tens[word];
+      else if (word === 'hundred') current = (current || 1) * 100;
+      else if (word === 'thousand') {
+        total += (current || 1) * 1000;
+        current = 0;
+      }
+    }
+    return total + current;
+  };
+
+  const handleReceiptUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setOcrStatus('Scanning receipt / UPI screenshot...');
+    setRawOcrText('');
+
+    try {
+      const processedDataUrl = await preprocessImage(file);
+      const result = await Tesseract.recognize(processedDataUrl, 'eng');
+      const text = result.data.text;
+      setRawOcrText(text);
+
+      let extractedAmount = '';
+      const numericMatch = text.match(/(?:₹|Rs\.?|INR|Grand Total|Total)\s*[:\-]?\s*(\d+(?:,\d{3})*\.\d{2})/i);
+      if (numericMatch) {
+        extractedAmount = numericMatch[1].replace(/,/g, '');
+      }
+
+      if (!extractedAmount) {
+        const wordsMatch = text.match(/Amount in Words\s*[:\-]?\s*Rupees\s+([A-Za-z\s]+?)\s+Only/i);
+        if (wordsMatch) {
+          const parsedNum = wordsToNumber(wordsMatch[1]);
+          if (parsedNum > 0) extractedAmount = String(parsedNum);
+        }
+      }
+      if (extractedAmount) setAmountRupees(extractedAmount);
+
+      const utrMatch = text.match(/\b\d{12}\b/);
+      if (utrMatch) setUtrReference(utrMatch[0]);
+
+      let detectedTitle = '';
+      if (/blink commerce|blinkit/i.test(text)) detectedTitle = 'Blinkit Groceries';
+      else if (/zomato/i.test(text)) detectedTitle = 'Zomato Order';
+      else if (/zepto/i.test(text)) detectedTitle = 'Zepto Groceries';
+      else if (/swiggy/i.test(text)) detectedTitle = 'Swiggy Order';
+      else if (/dmart|d-mart|avenue supermarts/i.test(text)) detectedTitle = 'D-Mart Groceries';
+
+      const hasNonVeg = /\b(chicken|mutton|egg|eggs|fish|prawns|biryani)\b/i.test(text);
+      if (hasNonVeg) {
+        setExcludeVegetarians(true);
+        detectedTitle = detectedTitle ? `${detectedTitle} (Non-Veg)` : 'Non-Veg Order';
+      }
+
+      if (!title) {
+        setTitle(detectedTitle || 'Scanned Bill / UPI Payment');
+      }
+
+      setOcrStatus('Scan complete! Verify extracted details below.');
+    } catch {
+      setOcrStatus('OCR failed on this image. Enter details manually.');
+    }
+  };
+
+  const handleAddExpense = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setMessage({ type: '', text: '' });
+
+    try {
+      const res = await fetch(`${API_ROOT}/${selectedFlatId}/expenses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          paidByMemberId: Number(paidByMemberId),
+          title,
+          amountRupees: Number(amountRupees),
+          utrReference: utrReference || null,
+          excludeVegetarians
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save expense');
+
+      setMessage({ type: 'success', text: `Saved "${data.title}" (₹${data.totalAmountRupees})!` });
+      setTitle('');
+      setAmountRupees('');
+      setUtrReference('');
+      setExcludeVegetarians(false);
+      setRawOcrText('');
+      setOcrStatus('');
+      await loadFlatData(selectedFlatId);
+      setActiveTab('settle');
+    } catch (err) {
+      setMessage({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddMember = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setMessage({ type: '', text: '' });
+
+    try {
+      const res = await fetch(`${API_ROOT}/${selectedFlatId}/members`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: memberName,
+          upiId: memberUpi,
+          dietType: memberDiet
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to add roommate');
+
+      setMessage({ type: 'success', text: `Added ${data.name} (${data.dietType}) to flat!` });
+      setMemberName('');
+      setMemberUpi('');
+      setMemberDiet('VEG');
+      await loadFlatData(selectedFlatId);
+    } catch (err) {
+      setMessage({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCreateFlat = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setMessage({ type: '', text: '' });
+
+    try {
+      const res = await fetch(API_ROOT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newFlatName })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create flat');
+
+      setNewFlatName('');
+      await loadFlats();
+      setSelectedFlatId(data.id);
+      setMessage({ type: 'success', text: `Created "${data.name}"! Invite Code: ${data.inviteCode}` });
+    } catch (err) {
+      setMessage({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleJoinByCode = async (e) => {
+    e.preventDefault();
+    setMessage({ type: '', text: '' });
+    try {
+      const res = await fetch(`${API_ROOT}/invite/${joinCode}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Invalid invite code');
+
+      setJoinCode('');
+      await loadFlats();
+      setSelectedFlatId(data.id);
+      setMessage({ type: 'success', text: `Switched to "${data.name}"` });
+    } catch (err) {
+      setMessage({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleCreateChore = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setMessage({ type: '', text: '' });
+    try {
+      const res = await fetch(`${API_ROOT}/${selectedFlatId}/chores`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: newChoreTitle })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to add chore');
+      setNewChoreTitle('');
+      await loadFlatData(selectedFlatId);
+      setMessage({ type: 'success', text: `Added "${data.title}" rotation!` });
+    } catch (err) {
+      setMessage({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCompleteChore = async (choreId) => {
+    setMessage({ type: '', text: '' });
+    try {
+      const res = await fetch(`${API_ROOT}/${selectedFlatId}/chores/${choreId}/complete`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to rotate chore');
+      await loadFlatData(selectedFlatId);
+      setMessage({ type: 'success', text: `Done! Next turn for "${data.title}": ${data.currentMemberName}` });
+    } catch (err) {
+      setMessage({ type: 'error', text: err.message });
+    }
+  };
+
+  const currentFlat = flats.find((f) => f.id === selectedFlatId);
+
+  return (
+    <div className="app-container">
+      <div className="header">
+        <div>
+          <h1>FlatMate Reconciler</h1>
+          <p style={{ fontSize: '0.85rem', color: '#cbd5e1', marginTop: '4px' }}>
+            {currentFlat ? `${currentFlat.name} (Code: ${currentFlat.inviteCode})` : 'Loading flat...'} • {members.length} Roommates
+          </p>
+        </div>
+        <span className="badge">₹0 OCR + UPI</span>
+      </div>
+
+      {message.text && (
+        <div className={message.type === 'error' ? 'alert-error' : 'alert-success'}>
+          {message.text}
+        </div>
+      )}
+
+      <div className="tabs" style={{ flexWrap: 'wrap' }}>
+        <button
+          className={`tab-btn ${activeTab === 'settle' ? 'active' : ''}`}
+          onClick={() => setActiveTab('settle')}
+        >
+          <IndianRupee size={16} /> Settle ({settlements.length})
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'add' ? 'active' : ''}`}
+          onClick={() => setActiveTab('add')}
+        >
+          <Camera size={16} /> Scan / Add
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'history' ? 'active' : ''}`}
+          onClick={() => setActiveTab('history')}
+        >
+          <Receipt size={16} /> Bills ({expenses.length})
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'chores' ? 'active' : ''}`}
+          onClick={() => setActiveTab('chores')}
+        >
+          <Droplets size={16} /> Chores ({chores.length})
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'flat' ? 'active' : ''}`}
+          onClick={() => setActiveTab('flat')}
+        >
+          <Home size={16} /> Flat ({members.length})
+        </button>
+      </div>
+
+      {activeTab === 'settle' && (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+            <h2 style={{ margin: 0 }}><Users size={18} /> Simplified Month-End Transfers</h2>
+            <button onClick={() => loadFlatData(selectedFlatId)} style={{ border: 'none', background: 'transparent', cursor: 'pointer' }}>
+              <RefreshCw size={16} />
+            </button>
+          </div>
+
+          {settlements.length === 0 ? (
+            <p style={{ color: '#64748b' }}>Everyone is completely settled up!</p>
+          ) : (
+            settlements.map((s, idx) => (
+              <div key={idx} className="settlement-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem' }}>
+                    {s.fromMemberName} <span style={{ color: '#64748b' }}>pays</span> {s.toMemberName}
+                  </div>
+                  <div style={{ fontSize: '0.82rem', color: '#64748b', marginTop: '2px' }}>
+                    UPI: {s.toMemberUpiId}
+                  </div>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <div style={{ fontWeight: 800, fontSize: '1.1rem', color: '#0f172a', marginBottom: '6px' }}>
+                    ₹{s.amountRupees.toFixed(2)}
+                  </div>
+                  <a href={s.upiDeepLink} className="upi-btn">
+                    <Send size={14} /> Pay via UPI
+                  </a>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {activeTab === 'add' && (
+        <div className="card">
+          <h2><Camera size={18} /> Scan Receipt or UPI Screenshot</h2>
+
+          <div className="ocr-box">
+            <input type="file" accept="image/*" onChange={handleReceiptUpload} />
+            <p style={{ fontSize: '0.82rem', color: '#1e40af', marginTop: '8px' }}>
+              {ocrStatus || 'Upload a GPay/PhonePe screenshot or grocery bill to auto-fill'}
+            </p>
+            {rawOcrText && (
+              <details style={{ marginTop: '8px', textAlign: 'left', fontSize: '0.78rem' }}>
+                <summary style={{ cursor: 'pointer', fontWeight: 600 }}>View Extracted OCR Text</summary>
+                <pre style={{ whiteSpace: 'pre-wrap', marginTop: '6px', background: 'white', padding: '8px', borderRadius: '6px' }}>
+                  {rawOcrText}
+                </pre>
+              </details>
+            )}
+          </div>
+
+          {members.length === 0 ? (
+            <p style={{ color: '#dc2626', fontWeight: 600 }}>
+              Add at least one roommate in the "Flat" tab before logging expenses.
+            </p>
+          ) : (
+            <form onSubmit={handleAddExpense}>
+              <div className="form-group">
+                <label>Paid By</label>
+                <select value={paidByMemberId} onChange={(e) => setPaidByMemberId(e.target.value)} required>
+                  {members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.dietType})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="form-group">
+                <label>Expense Title</label>
+                <input
+                  type="text"
+                  placeholder="e.g., Blinkit Groceries, Water Cans, Chicken"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="form-group">
+                <label>Total Amount (₹)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  placeholder="e.g., 450.00"
+                  value={amountRupees}
+                  onChange={(e) => setAmountRupees(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="form-group">
+                <label>UPI UTR Reference ID (Optional — prevents duplicate uploads)</label>
+                <input
+                  type="text"
+                  placeholder="12-digit UPI transaction ref"
+                  value={utrReference}
+                  onChange={(e) => setUtrReference(e.target.value)}
+                />
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={excludeVegetarians}
+                  onChange={(e) => setExcludeVegetarians(e.target.checked)}
+                />
+                Exclude Vegetarian Roommates (Non-Veg Item)
+              </label>
+
+              <button type="submit" className="submit-btn" disabled={submitting}>
+                {submitting ? 'Saving...' : 'Save & Recalculate Splits'}
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'history' && (
+        <div className="card">
+          <h2><Receipt size={18} /> Logged Flat Expenses</h2>
+          {expenses.length === 0 ? (
+            <p style={{ color: '#64748b' }}>No expenses logged for this flat yet.</p>
+          ) : (
+            expenses.map((exp) => (
+              <div key={exp.id} className="expense-item">
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+                  <span>{exp.title}</span>
+                  <span>₹{exp.totalAmountRupees.toFixed(2)}</span>
+                </div>
+                <div style={{ fontSize: '0.82rem', color: '#64748b', marginTop: '3px' }}>
+                  Paid by {exp.paidByName} • {exp.expenseDate}
+                  {exp.utrReference && ` • UTR: ${exp.utrReference}`}
+                </div>
+                <div className="split-pills">
+                  {exp.splitSummary.map((item, i) => (
+                    <span key={i} className="pill">{item}</span>
+                  ))}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {activeTab === 'chores' && (
+        <div className="card">
+          <h2><Droplets size={18} /> Water-Can & Chore Turn Rotation</h2>
+
+          {chores.length === 0 ? (
+            <p style={{ color: '#64748b', marginBottom: '14px' }}>
+              No rotating chores yet. Add "20L Water Can" or "Garbage & Kitchen" below!
+            </p>
+          ) : (
+            chores.map((c) => (
+              <div key={c.id} className="settlement-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem' }}>{c.title}</div>
+                  <div style={{ fontSize: '0.85rem', color: '#2563eb', fontWeight: 600, marginTop: '3px' }}>
+                    Current Turn: {c.currentMemberName}
+                  </div>
+                  {c.lastCompletedAt && (
+                    <div style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '2px' }}>
+                      Last done: {new Date(c.lastCompletedAt).toLocaleString()}
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={() => handleCompleteChore(c.id)}
+                  className="upi-btn"
+                  style={{ border: 'none', cursor: 'pointer' }}
+                >
+                  <CheckCircle2 size={14} /> Mark Done
+                </button>
+              </div>
+            ))
+          )}
+
+          <form onSubmit={handleCreateChore} style={{ marginTop: '16px' }}>
+            <div className="form-group">
+              <label>Add Rotating Task</label>
+              <input
+                type="text"
+                placeholder="e.g., 20L Water Can Order, Wi-Fi Recharge, Trash"
+                value={newChoreTitle}
+                onChange={(e) => setNewChoreTitle(e.target.value)}
+                required
+              />
+            </div>
+            <button type="submit" className="submit-btn" disabled={submitting}>
+              Add to Rotation
+            </button>
+          </form>
+        </div>
+      )}
+
+      {activeTab === 'flat' && (
+        <>
+          <div className="card">
+            <h2><Users size={18} /> Current Roommates</h2>
+            {members.length === 0 ? (
+              <p style={{ color: '#64748b', marginBottom: '12px' }}>No roommates yet. Add one below!</p>
+            ) : (
+              members.map((m) => (
+                <div key={m.id} className="settlement-row">
+                  <div>
+                    <div style={{ fontWeight: 700 }}>{m.name}</div>
+                    <div style={{ fontSize: '0.82rem', color: '#64748b' }}>UPI: {m.upiId}</div>
+                  </div>
+                  <span className="pill">{m.dietType}</span>
+                </div>
+              ))
+            )}
+
+            <h3 style={{ fontSize: '1rem', marginTop: '18px', marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <UserPlus size={16} /> Add Roommate
+            </h3>
+            <form onSubmit={handleAddMember}>
+              <div className="form-group">
+                <label>Roommate Name</label>
+                <input
+                  type="text"
+                  placeholder="e.g., Tejas"
+                  value={memberName}
+                  onChange={(e) => setMemberName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="form-group">
+                <label>UPI ID (for receiving settlements)</label>
+                <input
+                  type="text"
+                  placeholder="e.g., tejas@okaxis"
+                  value={memberUpi}
+                  onChange={(e) => setMemberUpi(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="form-group">
+                <label>Diet Type</label>
+                <select value={memberDiet} onChange={(e) => setMemberDiet(e.target.value)}>
+                  <option value="VEG">VEG (Skipped on Non-Veg bills)</option>
+                  <option value="NON_VEG">NON_VEG</option>
+                  <option value="EGGETARIAN">EGGETARIAN</option>
+                </select>
+              </div>
+              <button type="submit" className="submit-btn" disabled={submitting}>
+                Add Roommate to Flat
+              </button>
+            </form>
+          </div>
+
+          <div className="card">
+            <h2><Home size={18} /> Switch, Create, or Join a Flat</h2>
+            {flats.length > 0 && (
+              <div className="form-group">
+                <label>Active Flat</label>
+                <select value={selectedFlatId} onChange={(e) => setSelectedFlatId(Number(e.target.value))}>
+                  {flats.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name} (Invite Code: {f.inviteCode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <form onSubmit={handleCreateFlat} style={{ marginTop: '14px' }}>
+              <div className="form-group">
+                <label>Create a New Flat / PG Group</label>
+                <input
+                  type="text"
+                  placeholder="e.g., Colaba Room 30"
+                  value={newFlatName}
+                  onChange={(e) => setNewFlatName(e.target.value)}
+                  required
+                />
+              </div>
+              <button type="submit" className="submit-btn" disabled={submitting}>
+                Create New Flat
+              </button>
+            </form>
+
+            <form onSubmit={handleJoinByCode} style={{ marginTop: '14px' }}>
+              <div className="form-group">
+                <label>Join Existing Flat via 6-Character Invite Code</label>
+                <input
+                  type="text"
+                  placeholder="e.g., A1B2C3"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value)}
+                  required
+                />
+              </div>
+              <button type="submit" className="submit-btn" style={{ background: '#0f172a' }}>
+                Switch to Flat by Code
+              </button>
+            </form>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
