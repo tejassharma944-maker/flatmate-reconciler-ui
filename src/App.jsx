@@ -104,7 +104,6 @@ export default function App() {
     }
   }, [selectedFlatId]);
 
-  // 1. Upscale 2.5x + contrast boost so ₹ is not misread as '3'
   const preprocessImage = (file) => {
     return new Promise((resolve) => {
       const img = new Image();
@@ -163,14 +162,12 @@ export default function App() {
   };
 
   const extractPrintedGrandTotal = (text) => {
-    // 1. Always trust "Amount in Words" first (immune to ₹ -> 3 digit glitches)
     const wordsMatch = text.match(/Amount in Words\s*[:\-]?\s*Rupees\s+([A-Za-z\s]+?)\s+Only/i);
     if (wordsMatch) {
       const wordsNum = wordsToNumber(wordsMatch[1]);
       if (wordsNum > 0) return wordsNum;
     }
 
-    // 2. Otherwise read Grand Total, stripping leading 3/2 if ₹ was misread (e.g. 3785.00 -> 785.00)
     const grandMatch = text.match(/Grand\s*Total\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s*(\d+(?:,\d{3})*\.\d{2})/i);
     if (grandMatch) {
       const raw = grandMatch[1].replace(/,/g, '');
@@ -185,7 +182,8 @@ export default function App() {
 
   const parseReceiptLines = (text, printedGrandTotal) => {
     const nonVegRegex = /\b(chicken|mutton|egg|eggs|fish|prawns|shrimp|crab|keema|salami|bacon|sausage|biryani|meat)\b/i;
-    const ignoreLineRegex = /\b(subtotal|sub total|grand total|total|amount|paid|mrp|savings|discount|balance|change)\b/i;
+    // Catch OCR variations like "Sub-total", "Subtota1", "Item Subtota", "Grand Total", etc.
+    const ignoreLineRegex = /(sub[\s\-]*tot|grand[\s\-]*tot|\btotal\b|item\s*sub|amount\s*in\s*words|\bpaid\b|\bmrp\b|savings|discount|balance|change|\butr\b|order\s*id|gstin)/i;
 
     const lines = text.split('\n');
     const items = [];
@@ -201,7 +199,6 @@ export default function App() {
       let price = parseFloat(rawDigits);
       if (isNaN(price) || price <= 0) continue;
 
-      // Track whether rawDigits looks like ₹ was misread as leading '3' or '2' (e.g., 3225.00, 395.00, 3110.00)
       const hasSuspiciousPrefix = /^[23]\d{2,3}\.\d{2}$/.test(rawDigits);
       const strippedPrice = hasSuspiciousPrefix ? parseFloat(rawDigits.slice(1)) : price;
 
@@ -209,6 +206,7 @@ export default function App() {
         .slice(0, priceMatch.index)
         .replace(/^\d+[\.\)]\s*/, '')
         .replace(/\s+\d+\s*$/, '')
+        .replace(/[:\-]+$/, '')
         .trim();
 
       if (name.length < 2) continue;
@@ -223,7 +221,7 @@ export default function App() {
       });
     }
 
-    // If sum exceeds printedGrandTotal, greedily strip leading '3'/'2' (₹ misread) on items until sum matches!
+    // 1. Reconcile ₹ -> 3/2 digit glitches against Grand Total
     if (printedGrandTotal && items.length > 0) {
       let currentSum = items.reduce((s, i) => s + i.price, 0);
       if (currentSum > printedGrandTotal + 50) {
@@ -239,7 +237,18 @@ export default function App() {
       }
     }
 
-    return items.map(({ id, name, price, isNonVeg }) => ({ id, name, price, isNonVeg }));
+    // 2. Mathematical Subtotal Filter: drop any row whose price equals the sum of the rows before it
+    const filteredItems = [];
+    let runningSum = 0;
+    for (const item of items) {
+      if (filteredItems.length >= 2 && Math.abs(item.price - runningSum) < 0.05) {
+        continue; // Skip disguised Item Subtotal line
+      }
+      filteredItems.push(item);
+      runningSum += item.price;
+    }
+
+    return filteredItems.map(({ id, name, price, isNonVeg }) => ({ id, name, price, isNonVeg }));
   };
 
   const handleReceiptUpload = async (e) => {
