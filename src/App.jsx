@@ -104,12 +104,12 @@ export default function App() {
     }
   }, [selectedFlatId]);
 
-  // 1. Upscale 2x + gentle grayscale
+  // 1. Upscale 2.5x + contrast boost so ₹ is not misread as '3'
   const preprocessImage = (file) => {
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
-        const scale = 2;
+        const scale = 2.5;
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
         canvas.width = img.width * scale;
@@ -121,11 +121,13 @@ export default function App() {
 
         const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
         const data = imageData.data;
+        const contrast = 1.25;
         for (let i = 0, n = data.length; i < n; i += 4) {
           const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-          data[i] = gray;
-          data[i + 1] = gray;
-          data[i + 2] = gray;
+          const adjusted = Math.min(255, Math.max(0, (gray - 128) * contrast + 128));
+          data[i] = adjusted;
+          data[i + 1] = adjusted;
+          data[i + 2] = adjusted;
         }
         ctx.putImageData(imageData, 0, 0);
         resolve(canvas.toDataURL('image/png'));
@@ -160,7 +162,28 @@ export default function App() {
     return total + current;
   };
 
-  const parseReceiptLines = (text) => {
+  const extractPrintedGrandTotal = (text) => {
+    // 1. Always trust "Amount in Words" first (immune to ₹ -> 3 digit glitches)
+    const wordsMatch = text.match(/Amount in Words\s*[:\-]?\s*Rupees\s+([A-Za-z\s]+?)\s+Only/i);
+    if (wordsMatch) {
+      const wordsNum = wordsToNumber(wordsMatch[1]);
+      if (wordsNum > 0) return wordsNum;
+    }
+
+    // 2. Otherwise read Grand Total, stripping leading 3/2 if ₹ was misread (e.g. 3785.00 -> 785.00)
+    const grandMatch = text.match(/Grand\s*Total\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s*(\d+(?:,\d{3})*\.\d{2})/i);
+    if (grandMatch) {
+      const raw = grandMatch[1].replace(/,/g, '');
+      const val = parseFloat(raw);
+      if (/^[23]\d{3}\.\d{2}$/.test(raw) && val > 2000) {
+        return parseFloat(raw.slice(1));
+      }
+      return val;
+    }
+    return null;
+  };
+
+  const parseReceiptLines = (text, printedGrandTotal) => {
     const nonVegRegex = /\b(chicken|mutton|egg|eggs|fish|prawns|shrimp|crab|keema|salami|bacon|sausage|biryani|meat)\b/i;
     const ignoreLineRegex = /\b(subtotal|sub total|grand total|total|amount|paid|mrp|savings|discount|balance|change)\b/i;
 
@@ -171,14 +194,17 @@ export default function App() {
       const line = rawLine.trim();
       if (!line || ignoreLineRegex.test(line)) continue;
 
-      // Match price at the end of a receipt line (e.g., ₹240.00, Rs 48.00, or 56.00)
       const priceMatch = line.match(/(?:₹|Rs\.?|INR)?\s*(\d+(?:,\d{3})*\.\d{2})\s*$/i);
       if (!priceMatch) continue;
 
-      const price = parseFloat(priceMatch[1].replace(/,/g, ''));
+      const rawDigits = priceMatch[1].replace(/,/g, '');
+      let price = parseFloat(rawDigits);
       if (isNaN(price) || price <= 0) continue;
 
-      // Clean item name (strip leading numbering like "1." and trailing qty/price)
+      // Track whether rawDigits looks like ₹ was misread as leading '3' or '2' (e.g., 3225.00, 395.00, 3110.00)
+      const hasSuspiciousPrefix = /^[23]\d{2,3}\.\d{2}$/.test(rawDigits);
+      const strippedPrice = hasSuspiciousPrefix ? parseFloat(rawDigits.slice(1)) : price;
+
       let name = line
         .slice(0, priceMatch.index)
         .replace(/^\d+[\.\)]\s*/, '')
@@ -191,11 +217,29 @@ export default function App() {
         id: `${Date.now()}-${Math.random()}`,
         name,
         price,
+        strippedPrice,
+        hasSuspiciousPrefix,
         isNonVeg: nonVegRegex.test(name)
       });
     }
 
-    return items;
+    // If sum exceeds printedGrandTotal, greedily strip leading '3'/'2' (₹ misread) on items until sum matches!
+    if (printedGrandTotal && items.length > 0) {
+      let currentSum = items.reduce((s, i) => s + i.price, 0);
+      if (currentSum > printedGrandTotal + 50) {
+        for (const item of items) {
+          if (item.hasSuspiciousPrefix && item.price > item.strippedPrice) {
+            const saving = item.price - item.strippedPrice;
+            if (currentSum - saving >= printedGrandTotal - 5) {
+              item.price = item.strippedPrice;
+              currentSum -= saving;
+            }
+          }
+        }
+      }
+    }
+
+    return items.map(({ id, name, price, isNonVeg }) => ({ id, name, price, isNonVeg }));
   };
 
   const handleReceiptUpload = async (e) => {
@@ -212,39 +256,31 @@ export default function App() {
       const text = result.data.text;
       setRawOcrText(text);
 
-      // 1. Parse individual line items & auto-classify Non-Veg vs Shared
-      const extractedItems = parseReceiptLines(text);
+      const printedGrandTotal = extractPrintedGrandTotal(text);
+      const extractedItems = parseReceiptLines(text, printedGrandTotal);
       setParsedItems(extractedItems);
 
-      // 2. Fallback total extraction if OCR couldn't read individual lines
       let extractedAmount = '';
       if (extractedItems.length > 0) {
         const sum = extractedItems.reduce((acc, item) => acc + item.price, 0);
         extractedAmount = sum.toFixed(2);
+      } else if (printedGrandTotal) {
+        extractedAmount = printedGrandTotal.toFixed(2);
       } else {
         const numericMatch = text.match(/(?:₹|Rs\.?|INR|Grand Total|Total)\s*[:\-]?\s*(\d+(?:,\d{3})*\.\d{2})/i);
         if (numericMatch) {
           extractedAmount = numericMatch[1].replace(/,/g, '');
         }
-        if (!extractedAmount) {
-          const wordsMatch = text.match(/Amount in Words\s*[:\-]?\s*Rupees\s+([A-Za-z\s]+?)\s+Only/i);
-          if (wordsMatch) {
-            const parsedNum = wordsToNumber(wordsMatch[1]);
-            if (parsedNum > 0) extractedAmount = String(parsedNum);
-          }
-        }
       }
       if (extractedAmount) setAmountRupees(extractedAmount);
 
-      // 3. Extract 12-digit UTR
       const utrMatch = text.match(/\b\d{12}\b/);
       if (utrMatch) setUtrReference(utrMatch[0]);
 
-      // 4. Detect Merchant Title
       let detectedTitle = '';
       if (/blink commerce|blinkit/i.test(text)) detectedTitle = 'Blinkit Groceries';
       else if (/zomato/i.test(text)) detectedTitle = 'Zomato Order';
-      else if (/zepto/i.test(text)) detectedTitle = 'Zepto Groceries';
+      else if (/zepto|kirana cart/i.test(text)) detectedTitle = 'Zepto Groceries';
       else if (/swiggy/i.test(text)) detectedTitle = 'Swiggy Order';
       else if (/dmart|d-mart|avenue supermarts/i.test(text)) detectedTitle = 'D-Mart Groceries';
 
@@ -265,6 +301,16 @@ export default function App() {
     } catch {
       setOcrStatus('OCR failed on this image. Enter details manually.');
     }
+  };
+
+  const updateItemPrice = (id, newPriceStr) => {
+    const newPrice = parseFloat(newPriceStr) || 0;
+    setParsedItems((prev) => {
+      const updated = prev.map((p) => (p.id === id ? { ...p, price: newPrice } : p));
+      const newSum = updated.reduce((s, i) => s + i.price, 0);
+      setAmountRupees(newSum.toFixed(2));
+      return updated;
+    });
   };
 
   const handleAddExpense = async (e) => {
@@ -609,31 +655,53 @@ export default function App() {
               {parsedItems.length > 0 ? (
                 <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px', marginBottom: '14px' }}>
                   <div style={{ fontWeight: 700, fontSize: '0.88rem', marginBottom: '8px', color: '#0f172a' }}>
-                    Smart Line-Item Split (tap an item to toggle Non-Veg / Shared):
+                    Smart Line-Item Split (tap badge to toggle Non-Veg / Shared, or edit price):
                   </div>
                   {parsedItems.map((item) => (
                     <div
                       key={item.id}
-                      onClick={() =>
-                        setParsedItems((prev) =>
-                          prev.map((p) => (p.id === item.id ? { ...p, isNonVeg: !p.isNonVeg } : p))
-                        )
-                      }
                       style={{
                         display: 'flex',
                         justifyContent: 'space-between',
                         alignItems: 'center',
+                        gap: '8px',
                         padding: '6px 8px',
                         marginBottom: '4px',
                         borderRadius: '6px',
                         background: item.isNonVeg ? '#fef2f2' : '#f0fdf4',
-                        cursor: 'pointer',
                         fontSize: '0.85rem'
                       }}
                     >
-                      <span>{item.name} — <strong>₹{item.price.toFixed(2)}</strong></span>
-                      <span style={{ fontWeight: 700, color: item.isNonVeg ? '#dc2626' : '#16a34a' }}>
-                        {item.isNonVeg ? '🍗 Non-Veg Only' : '🥗 Shared All'}
+                      <span style={{ flex: 1 }}>{item.name}</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={item.price}
+                        onChange={(e) => updateItemPrice(item.id, e.target.value)}
+                        style={{
+                          width: '74px',
+                          padding: '3px 6px',
+                          borderRadius: '4px',
+                          border: '1px solid #cbd5e1',
+                          fontSize: '0.82rem',
+                          fontWeight: 700,
+                          textAlign: 'right'
+                        }}
+                      />
+                      <span
+                        onClick={() =>
+                          setParsedItems((prev) =>
+                            prev.map((p) => (p.id === item.id ? { ...p, isNonVeg: !p.isNonVeg } : p))
+                          )
+                        }
+                        style={{
+                          fontWeight: 700,
+                          color: item.isNonVeg ? '#dc2626' : '#16a34a',
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        {item.isNonVeg ? '🍗 Non-Veg' : '🥗 Shared'}
                       </span>
                     </div>
                   ))}
