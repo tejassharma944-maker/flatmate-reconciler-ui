@@ -31,6 +31,7 @@ export default function App() {
   const [paidByMemberId, setPaidByMemberId] = useState('');
   const [utrReference, setUtrReference] = useState('');
   const [excludeVegetarians, setExcludeVegetarians] = useState(false);
+  const [parsedItems, setParsedItems] = useState([]);
 
   // Add Roommate & Flat Form State
   const [memberName, setMemberName] = useState('');
@@ -159,12 +160,51 @@ export default function App() {
     return total + current;
   };
 
+  const parseReceiptLines = (text) => {
+    const nonVegRegex = /\b(chicken|mutton|egg|eggs|fish|prawns|shrimp|crab|keema|salami|bacon|sausage|biryani|meat)\b/i;
+    const ignoreLineRegex = /\b(subtotal|sub total|grand total|total|amount|paid|mrp|savings|discount|balance|change)\b/i;
+
+    const lines = text.split('\n');
+    const items = [];
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || ignoreLineRegex.test(line)) continue;
+
+      // Match price at the end of a receipt line (e.g., ₹240.00, Rs 48.00, or 56.00)
+      const priceMatch = line.match(/(?:₹|Rs\.?|INR)?\s*(\d+(?:,\d{3})*\.\d{2})\s*$/i);
+      if (!priceMatch) continue;
+
+      const price = parseFloat(priceMatch[1].replace(/,/g, ''));
+      if (isNaN(price) || price <= 0) continue;
+
+      // Clean item name (strip leading numbering like "1." and trailing qty/price)
+      let name = line
+        .slice(0, priceMatch.index)
+        .replace(/^\d+[\.\)]\s*/, '')
+        .replace(/\s+\d+\s*$/, '')
+        .trim();
+
+      if (name.length < 2) continue;
+
+      items.push({
+        id: `${Date.now()}-${Math.random()}`,
+        name,
+        price,
+        isNonVeg: nonVegRegex.test(name)
+      });
+    }
+
+    return items;
+  };
+
   const handleReceiptUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    setOcrStatus('Scanning receipt / UPI screenshot...');
+    setOcrStatus('Scanning receipt & classifying line items...');
     setRawOcrText('');
+    setParsedItems([]);
 
     try {
       const processedDataUrl = await preprocessImage(file);
@@ -172,24 +212,35 @@ export default function App() {
       const text = result.data.text;
       setRawOcrText(text);
 
-      let extractedAmount = '';
-      const numericMatch = text.match(/(?:₹|Rs\.?|INR|Grand Total|Total)\s*[:\-]?\s*(\d+(?:,\d{3})*\.\d{2})/i);
-      if (numericMatch) {
-        extractedAmount = numericMatch[1].replace(/,/g, '');
-      }
+      // 1. Parse individual line items & auto-classify Non-Veg vs Shared
+      const extractedItems = parseReceiptLines(text);
+      setParsedItems(extractedItems);
 
-      if (!extractedAmount) {
-        const wordsMatch = text.match(/Amount in Words\s*[:\-]?\s*Rupees\s+([A-Za-z\s]+?)\s+Only/i);
-        if (wordsMatch) {
-          const parsedNum = wordsToNumber(wordsMatch[1]);
-          if (parsedNum > 0) extractedAmount = String(parsedNum);
+      // 2. Fallback total extraction if OCR couldn't read individual lines
+      let extractedAmount = '';
+      if (extractedItems.length > 0) {
+        const sum = extractedItems.reduce((acc, item) => acc + item.price, 0);
+        extractedAmount = sum.toFixed(2);
+      } else {
+        const numericMatch = text.match(/(?:₹|Rs\.?|INR|Grand Total|Total)\s*[:\-]?\s*(\d+(?:,\d{3})*\.\d{2})/i);
+        if (numericMatch) {
+          extractedAmount = numericMatch[1].replace(/,/g, '');
+        }
+        if (!extractedAmount) {
+          const wordsMatch = text.match(/Amount in Words\s*[:\-]?\s*Rupees\s+([A-Za-z\s]+?)\s+Only/i);
+          if (wordsMatch) {
+            const parsedNum = wordsToNumber(wordsMatch[1]);
+            if (parsedNum > 0) extractedAmount = String(parsedNum);
+          }
         }
       }
       if (extractedAmount) setAmountRupees(extractedAmount);
 
+      // 3. Extract 12-digit UTR
       const utrMatch = text.match(/\b\d{12}\b/);
       if (utrMatch) setUtrReference(utrMatch[0]);
 
+      // 4. Detect Merchant Title
       let detectedTitle = '';
       if (/blink commerce|blinkit/i.test(text)) detectedTitle = 'Blinkit Groceries';
       else if (/zomato/i.test(text)) detectedTitle = 'Zomato Order';
@@ -197,17 +248,20 @@ export default function App() {
       else if (/swiggy/i.test(text)) detectedTitle = 'Swiggy Order';
       else if (/dmart|d-mart|avenue supermarts/i.test(text)) detectedTitle = 'D-Mart Groceries';
 
-      const hasNonVeg = /\b(chicken|mutton|egg|eggs|fish|prawns|biryani)\b/i.test(text);
-      if (hasNonVeg) {
+      const hasAnyNonVeg = extractedItems.some((i) => i.isNonVeg) || /\b(chicken|mutton|egg|eggs|fish|prawns|biryani)\b/i.test(text);
+      if (extractedItems.length === 0 && hasAnyNonVeg) {
         setExcludeVegetarians(true);
-        detectedTitle = detectedTitle ? `${detectedTitle} (Non-Veg)` : 'Non-Veg Order';
       }
 
       if (!title) {
         setTitle(detectedTitle || 'Scanned Bill / UPI Payment');
       }
 
-      setOcrStatus('Scan complete! Verify extracted details below.');
+      setOcrStatus(
+        extractedItems.length > 0
+          ? `Smart Scan found ${extractedItems.length} items and separated Non-Veg vs Shared!`
+          : 'Scan complete! Verify extracted details below.'
+      );
     } catch {
       setOcrStatus('OCR failed on this image. Enter details manually.');
     }
@@ -219,26 +273,61 @@ export default function App() {
     setMessage({ type: '', text: '' });
 
     try {
-      const res = await fetch(`${API_ROOT}/${selectedFlatId}/expenses`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const postExpense = async (payload) => {
+        const res = await fetch(`${API_ROOT}/${selectedFlatId}/expenses`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to save expense');
+        return data;
+      };
+
+      const nonVegItems = parsedItems.filter((i) => i.isNonVeg);
+      const sharedItems = parsedItems.filter((i) => !i.isNonVeg);
+
+      if (parsedItems.length > 0 && nonVegItems.length > 0 && sharedItems.length > 0) {
+        const nonVegTotal = Number(nonVegItems.reduce((s, i) => s + i.price, 0).toFixed(2));
+        const sharedTotal = Number(sharedItems.reduce((s, i) => s + i.price, 0).toFixed(2));
+
+        await postExpense({
+          paidByMemberId: Number(paidByMemberId),
+          title: `${title} — Non-Veg (${nonVegItems.map((i) => i.name).join(', ')})`,
+          amountRupees: nonVegTotal,
+          utrReference: utrReference || null,
+          excludeVegetarians: true
+        });
+
+        await postExpense({
+          paidByMemberId: Number(paidByMemberId),
+          title: `${title} — Shared (${sharedItems.map((i) => i.name).join(', ')})`,
+          amountRupees: sharedTotal,
+          utrReference: null,
+          excludeVegetarians: false
+        });
+
+        setMessage({
+          type: 'success',
+          text: `Auto-split "${title}": ₹${nonVegTotal} (Non-Veg only) + ₹${sharedTotal} (All roommates)!`
+        });
+      } else {
+        const onlyNonVeg = parsedItems.length > 0 ? nonVegItems.length > 0 : excludeVegetarians;
+        const data = await postExpense({
           paidByMemberId: Number(paidByMemberId),
           title,
           amountRupees: Number(amountRupees),
           utrReference: utrReference || null,
-          excludeVegetarians
-        })
-      });
+          excludeVegetarians: onlyNonVeg
+        });
+        setMessage({ type: 'success', text: `Saved "${data.title}" (₹${data.totalAmountRupees})!` });
+      }
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save expense');
-
-      setMessage({ type: 'success', text: `Saved "${data.title}" (₹${data.totalAmountRupees})!` });
       setTitle('');
       setAmountRupees('');
       setUtrReference('');
       setExcludeVegetarians(false);
+      setParsedItems([]);
       setRawOcrText('');
       setOcrStatus('');
       await loadFlatData(selectedFlatId);
@@ -517,14 +606,48 @@ export default function App() {
                 />
               </div>
 
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={excludeVegetarians}
-                  onChange={(e) => setExcludeVegetarians(e.target.checked)}
-                />
-                Exclude Vegetarian Roommates (Non-Veg Item)
-              </label>
+              {parsedItems.length > 0 ? (
+                <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px', marginBottom: '14px' }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.88rem', marginBottom: '8px', color: '#0f172a' }}>
+                    Smart Line-Item Split (tap an item to toggle Non-Veg / Shared):
+                  </div>
+                  {parsedItems.map((item) => (
+                    <div
+                      key={item.id}
+                      onClick={() =>
+                        setParsedItems((prev) =>
+                          prev.map((p) => (p.id === item.id ? { ...p, isNonVeg: !p.isNonVeg } : p))
+                        )
+                      }
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '6px 8px',
+                        marginBottom: '4px',
+                        borderRadius: '6px',
+                        background: item.isNonVeg ? '#fef2f2' : '#f0fdf4',
+                        cursor: 'pointer',
+                        fontSize: '0.85rem'
+                      }}
+                    >
+                      <span>{item.name} — <strong>₹{item.price.toFixed(2)}</strong></span>
+                      <span style={{ fontWeight: 700, color: item.isNonVeg ? '#dc2626' : '#16a34a' }}>
+                        {item.isNonVeg ? '🍗 Non-Veg Only' : '🥗 Shared All'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={excludeVegetarians}
+                    onChange={(e) => setExcludeVegetarians(e.target.checked)}
+                  />
+                  Exclude Vegetarian Roommates (Non-Veg Item)
+                </label>
+              )}
 
               <button type="submit" className="submit-btn" disabled={submitting}>
                 {submitting ? 'Saving...' : 'Save & Recalculate Splits'}
