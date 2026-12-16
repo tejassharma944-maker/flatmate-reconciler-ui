@@ -10,7 +10,8 @@ import {
   RefreshCw,
   Send,
   UserPlus,
-  Users
+  Users,
+  X
 } from 'lucide-react';
 
 const API_ROOT = import.meta.env.VITE_API_URL || 'http://localhost:8080/api/flats';
@@ -168,7 +169,7 @@ export default function App() {
       if (wordsNum > 0) return wordsNum;
     }
 
-    const grandMatch = text.match(/Grand\s*Total\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s*(\d+(?:,\d{3})*\.\d{2})/i);
+    const grandMatch = text.match(/Grand\s*Tot[a-z0-9]*\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s*(\d+(?:,\d{3})*\.\d{2})/i);
     if (grandMatch) {
       const raw = grandMatch[1].replace(/,/g, '');
       const val = parseFloat(raw);
@@ -182,8 +183,8 @@ export default function App() {
 
   const parseReceiptLines = (text, printedGrandTotal) => {
     const nonVegRegex = /\b(chicken|mutton|egg|eggs|fish|prawns|shrimp|crab|keema|salami|bacon|sausage|biryani|meat)\b/i;
-    // Catch OCR variations like "Sub-total", "Subtota1", "Item Subtota", "Grand Total", etc.
-    const ignoreLineRegex = /(sub[\s\-]*tot|grand[\s\-]*tot|\btotal\b|item\s*sub|amount\s*in\s*words|\bpaid\b|\bmrp\b|savings|discount|balance|change|\butr\b|order\s*id|gstin)/i;
+    // Catch any OCR variation of Subtotal / Total (Subtot, Subtota1, Item Sub, Grand Tot, etc.)
+    const ignoreLineRegex = /(sub[\s\-]*tot|grand[\s\-]*tot|tot[a0o]l|item\s*sub|amount\s*in\s*words|\bpaid\b|\bmrp\b|savings|discount|balance|change|\butr\b|order\s*id|gstin)/i;
 
     const lines = text.split('\n');
     const items = [];
@@ -237,12 +238,18 @@ export default function App() {
       }
     }
 
-    // 2. Mathematical Subtotal Filter: drop any row whose price equals the sum of the rows before it
+    // 2. Drop any disguised Subtotal line (matches running sum OR exceeds/equals Grand Total when multiple items exist)
     const filteredItems = [];
     let runningSum = 0;
     for (const item of items) {
-      if (filteredItems.length >= 2 && Math.abs(item.price - runningSum) < 0.05) {
-        continue; // Skip disguised Item Subtotal line
+      const matchesRunningSum = filteredItems.length >= 2 && Math.abs(item.price - runningSum) < 1.0;
+      const matchesStrippedRunningSum =
+        filteredItems.length >= 2 && item.hasSuspiciousPrefix && Math.abs(item.strippedPrice - runningSum) < 1.0;
+      const isImpossibleSingleItem =
+        printedGrandTotal && items.length > 2 && item.price >= printedGrandTotal - 0.05;
+
+      if (matchesRunningSum || matchesStrippedRunningSum || isImpossibleSingleItem) {
+        continue;
       }
       filteredItems.push(item);
       runningSum += item.price;
@@ -318,6 +325,15 @@ export default function App() {
       const updated = prev.map((p) => (p.id === id ? { ...p, price: newPrice } : p));
       const newSum = updated.reduce((s, i) => s + i.price, 0);
       setAmountRupees(newSum.toFixed(2));
+      return updated;
+    });
+  };
+
+  const removeParsedItem = (id) => {
+    setParsedItems((prev) => {
+      const updated = prev.filter((p) => p.id !== id);
+      const newSum = updated.reduce((s, i) => s + i.price, 0);
+      setAmountRupees(updated.length > 0 ? newSum.toFixed(2) : '');
       return updated;
     });
   };
@@ -664,7 +680,7 @@ export default function App() {
               {parsedItems.length > 0 ? (
                 <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px', marginBottom: '14px' }}>
                   <div style={{ fontWeight: 700, fontSize: '0.88rem', marginBottom: '8px', color: '#0f172a' }}>
-                    Smart Line-Item Split (tap badge to toggle Non-Veg / Shared, or edit price):
+                    Smart Line-Item Split (tap badge to toggle, edit price, or ✕ remove):
                   </div>
                   {parsedItems.map((item) => (
                     <div
@@ -673,7 +689,7 @@ export default function App() {
                         display: 'flex',
                         justifyContent: 'space-between',
                         alignItems: 'center',
-                        gap: '8px',
+                        gap: '6px',
                         padding: '6px 8px',
                         marginBottom: '4px',
                         borderRadius: '6px',
@@ -688,7 +704,7 @@ export default function App() {
                         value={item.price}
                         onChange={(e) => updateItemPrice(item.id, e.target.value)}
                         style={{
-                          width: '74px',
+                          width: '70px',
                           padding: '3px 6px',
                           borderRadius: '4px',
                           border: '1px solid #cbd5e1',
@@ -712,6 +728,22 @@ export default function App() {
                       >
                         {item.isNonVeg ? '🍗 Non-Veg' : '🥗 Shared'}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => removeParsedItem(item.id)}
+                        title="Remove line"
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          color: '#64748b',
+                          cursor: 'pointer',
+                          padding: '2px',
+                          display: 'flex',
+                          alignItems: 'center'
+                        }}
+                      >
+                        <X size={14} />
+                      </button>
                     </div>
                   ))}
                 </div>
