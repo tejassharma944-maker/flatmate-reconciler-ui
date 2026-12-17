@@ -6,6 +6,8 @@ import {
   Droplets,
   Home,
   IndianRupee,
+  Lock,
+  LogOut,
   Receipt,
   RefreshCw,
   Send,
@@ -15,11 +17,24 @@ import {
 } from 'lucide-react';
 
 const API_ROOT = import.meta.env.VITE_API_URL || 'http://localhost:8080/api/flats';
+const STORAGE_KEY_FLATS = 'flatmate_saved_flats';
+const STORAGE_KEY_ACTIVE = 'flatmate_active_flat_id';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('settle');
-  const [flats, setFlats] = useState([]);
-  const [selectedFlatId, setSelectedFlatId] = useState(1);
+
+  // Private per-browser flat list (stored in localStorage, never fetched globally)
+  const [savedFlats, setSavedFlats] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(STORAGE_KEY_FLATS) || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [selectedFlatId, setSelectedFlatId] = useState(() => {
+    const raw = localStorage.getItem(STORAGE_KEY_ACTIVE);
+    return raw ? Number(raw) : null;
+  });
 
   const [members, setMembers] = useState([]);
   const [expenses, setExpenses] = useState([]);
@@ -39,7 +54,9 @@ export default function App() {
   const [memberUpi, setMemberUpi] = useState('');
   const [memberDiet, setMemberDiet] = useState('VEG');
   const [newFlatName, setNewFlatName] = useState('');
+  const [newFlatPin, setNewFlatPin] = useState('');
   const [joinCode, setJoinCode] = useState('');
+  const [joinPin, setJoinPin] = useState('');
 
   // Add Chore State
   const [newChoreTitle, setNewChoreTitle] = useState('');
@@ -50,20 +67,37 @@ export default function App() {
   const [message, setMessage] = useState({ type: '', text: '' });
   const [submitting, setSubmitting] = useState(false);
 
-  const loadFlats = async () => {
-    try {
-      const res = await fetch(API_ROOT);
-      const data = await res.json();
-      setFlats(data);
-      if (data.length > 0 && !data.some((f) => f.id === selectedFlatId)) {
-        setSelectedFlatId(data[0].id);
-      }
-    } catch {
-      // Handled by loadFlatData
+  const persistFlat = (flat) => {
+    setSavedFlats((prev) => {
+      const exists = prev.some((f) => f.id === flat.id);
+      const updated = exists ? prev.map((f) => (f.id === flat.id ? flat : f)) : [...prev, flat];
+      localStorage.setItem(STORAGE_KEY_FLATS, JSON.stringify(updated));
+      return updated;
+    });
+    setSelectedFlatId(flat.id);
+    localStorage.setItem(STORAGE_KEY_ACTIVE, String(flat.id));
+  };
+
+  const handleLeaveFlat = (flatId) => {
+    const updated = savedFlats.filter((f) => f.id !== flatId);
+    setSavedFlats(updated);
+    localStorage.setItem(STORAGE_KEY_FLATS, JSON.stringify(updated));
+    if (updated.length > 0) {
+      setSelectedFlatId(updated[0].id);
+      localStorage.setItem(STORAGE_KEY_ACTIVE, String(updated[0].id));
+    } else {
+      setSelectedFlatId(null);
+      localStorage.removeItem(STORAGE_KEY_ACTIVE);
+      setMembers([]);
+      setExpenses([]);
+      setSettlements([]);
+      setChores([]);
     }
+    setMessage({ type: 'success', text: 'Removed flat from this device.' });
   };
 
   const loadFlatData = async (flatId = selectedFlatId) => {
+    if (!flatId) return;
     try {
       const [membersRes, expensesRes, settlementsRes, choresRes] = await Promise.all([
         fetch(`${API_ROOT}/${flatId}/members`),
@@ -96,11 +130,8 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadFlats();
-  }, []);
-
-  useEffect(() => {
     if (selectedFlatId) {
+      localStorage.setItem(STORAGE_KEY_ACTIVE, String(selectedFlatId));
       loadFlatData(selectedFlatId);
     }
   }, [selectedFlatId]);
@@ -183,7 +214,6 @@ export default function App() {
 
   const parseReceiptLines = (text, printedGrandTotal) => {
     const nonVegRegex = /\b(chicken|mutton|egg|eggs|fish|prawns|shrimp|crab|keema|salami|bacon|sausage|biryani|meat)\b/i;
-    // Catch any OCR variation of Subtotal / Total (Subtot, Subtota1, Item Sub, Grand Tot, etc.)
     const ignoreLineRegex = /(sub[\s\-]*tot|grand[\s\-]*tot|tot[a0o]l|item\s*sub|amount\s*in\s*words|\bpaid\b|\bmrp\b|savings|discount|balance|change|\butr\b|order\s*id|gstin)/i;
 
     const lines = text.split('\n');
@@ -222,7 +252,6 @@ export default function App() {
       });
     }
 
-    // 1. Reconcile ₹ -> 3/2 digit glitches against Grand Total
     if (printedGrandTotal && items.length > 0) {
       let currentSum = items.reduce((s, i) => s + i.price, 0);
       if (currentSum > printedGrandTotal + 50) {
@@ -238,7 +267,6 @@ export default function App() {
       }
     }
 
-    // 2. Drop any disguised Subtotal line (matches running sum OR exceeds/equals Grand Total when multiple items exist)
     const filteredItems = [];
     let runningSum = 0;
     for (const item of items) {
@@ -449,15 +477,19 @@ export default function App() {
       const res = await fetch(API_ROOT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newFlatName })
+        body: JSON.stringify({ name: newFlatName, pin: newFlatPin })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to create flat');
 
       setNewFlatName('');
-      await loadFlats();
-      setSelectedFlatId(data.id);
-      setMessage({ type: 'success', text: `Created "${data.name}"! Invite Code: ${data.inviteCode}` });
+      setNewFlatPin('');
+      persistFlat(data);
+      setActiveTab('flat');
+      setMessage({
+        type: 'success',
+        text: `Created "${data.name}"! Share Invite Code: ${data.inviteCode} + your 4-digit PIN with roommates.`
+      });
     } catch (err) {
       setMessage({ type: 'error', text: err.message });
     } finally {
@@ -467,18 +499,26 @@ export default function App() {
 
   const handleJoinByCode = async (e) => {
     e.preventDefault();
+    setSubmitting(true);
     setMessage({ type: '', text: '' });
     try {
-      const res = await fetch(`${API_ROOT}/invite/${joinCode}`);
+      const res = await fetch(`${API_ROOT}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inviteCode: joinCode, pin: joinPin })
+      });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Invalid invite code');
+      if (!res.ok) throw new Error(data.error || 'Invalid invite code or PIN');
 
       setJoinCode('');
-      await loadFlats();
-      setSelectedFlatId(data.id);
-      setMessage({ type: 'success', text: `Switched to "${data.name}"` });
+      setJoinPin('');
+      persistFlat(data);
+      setActiveTab('settle');
+      setMessage({ type: 'success', text: `Joined "${data.name}"!` });
     } catch (err) {
       setMessage({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -519,7 +559,92 @@ export default function App() {
     }
   };
 
-  const currentFlat = flats.find((f) => f.id === selectedFlatId);
+  const currentFlat = savedFlats.find((f) => f.id === selectedFlatId);
+
+  // Welcome / Lock Screen when no flat is saved on this device yet
+  if (!selectedFlatId || !currentFlat) {
+    return (
+      <div className="app-container">
+        <div className="header">
+          <div>
+            <h1>FlatMate Reconciler</h1>
+            <p style={{ fontSize: '0.85rem', color: '#cbd5e1', marginTop: '4px' }}>
+              Private flat access • Protected by Invite Code & PIN
+            </p>
+          </div>
+          <span className="badge"><Lock size={12} style={{ marginRight: '4px' }} /> Private</span>
+        </div>
+
+        {message.text && (
+          <div className={message.type === 'error' ? 'alert-error' : 'alert-success'}>
+            {message.text}
+          </div>
+        )}
+
+        <div className="card">
+          <h2><Lock size={18} /> Join Existing Flat</h2>
+          <form onSubmit={handleJoinByCode}>
+            <div className="form-group">
+              <label>6-Character Invite Code</label>
+              <input
+                type="text"
+                placeholder="e.g., A1B2C3"
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                required
+              />
+            </div>
+            <div className="form-group">
+              <label>4-Digit Flat PIN</label>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                placeholder="e.g., 4829"
+                value={joinPin}
+                onChange={(e) => setJoinPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                required
+              />
+            </div>
+            <button type="submit" className="submit-btn" disabled={submitting}>
+              {submitting ? 'Verifying...' : 'Unlock Flat'}
+            </button>
+          </form>
+        </div>
+
+        <div className="card">
+          <h2><Home size={18} /> Create a New Flat</h2>
+          <form onSubmit={handleCreateFlat}>
+            <div className="form-group">
+              <label>Flat / PG Name</label>
+              <input
+                type="text"
+                placeholder="e.g., Bandra Flat 301"
+                value={newFlatName}
+                onChange={(e) => setNewFlatName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="form-group">
+              <label>Set a 4-Digit Flat PIN (share with roommates)</label>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                placeholder="4 digits (e.g., 4829)"
+                value={newFlatPin}
+                onChange={(e) => setNewFlatPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                required
+              />
+            </div>
+            <button type="submit" className="submit-btn" style={{ background: '#0f172a' }} disabled={submitting}>
+              {submitting ? 'Creating...' : 'Create Private Flat'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app-container">
@@ -527,7 +652,7 @@ export default function App() {
         <div>
           <h1>FlatMate Reconciler</h1>
           <p style={{ fontSize: '0.85rem', color: '#cbd5e1', marginTop: '4px' }}>
-            {currentFlat ? `${currentFlat.name} (Code: ${currentFlat.inviteCode})` : 'Loading flat...'} • {members.length} Roommates
+            {currentFlat.name} (Code: {currentFlat.inviteCode}) • {members.length} Roommates
           </p>
         </div>
         <span className="badge">₹0 OCR + UPI</span>
@@ -901,49 +1026,86 @@ export default function App() {
           </div>
 
           <div className="card">
-            <h2><Home size={18} /> Switch, Create, or Join a Flat</h2>
-            {flats.length > 0 && (
-              <div className="form-group">
-                <label>Active Flat</label>
-                <select value={selectedFlatId} onChange={(e) => setSelectedFlatId(Number(e.target.value))}>
-                  {flats.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name} (Invite Code: {f.inviteCode})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+            <h2><Home size={18} /> My Saved Flats</h2>
+            <div className="form-group">
+              <label>Switch Flat (only flats unlocked on this device appear here)</label>
+              <select value={selectedFlatId} onChange={(e) => setSelectedFlatId(Number(e.target.value))}>
+                {savedFlats.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name} (Code: {f.inviteCode})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleLeaveFlat(currentFlat.id)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: '#fee2e2',
+                color: '#b91c1c',
+                border: 'none',
+                borderRadius: '8px',
+                padding: '8px 12px',
+                fontWeight: 600,
+                cursor: 'pointer',
+                fontSize: '0.85rem'
+              }}
+            >
+              <LogOut size={14} /> Remove "{currentFlat.name}" from this device
+            </button>
 
-            <form onSubmit={handleCreateFlat} style={{ marginTop: '14px' }}>
+            <form onSubmit={handleJoinByCode} style={{ marginTop: '18px' }}>
               <div className="form-group">
-                <label>Create a New Flat / PG Group</label>
+                <label>Join Another Flat (Invite Code + 4-Digit PIN)</label>
+                <input
+                  type="text"
+                  placeholder="6-char Invite Code"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                  required
+                  style={{ marginBottom: '8px' }}
+                />
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  placeholder="4-digit PIN"
+                  value={joinPin}
+                  onChange={(e) => setJoinPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  required
+                />
+              </div>
+              <button type="submit" className="submit-btn" style={{ background: '#0f172a' }} disabled={submitting}>
+                Unlock & Switch Flat
+              </button>
+            </form>
+
+            <form onSubmit={handleCreateFlat} style={{ marginTop: '18px' }}>
+              <div className="form-group">
+                <label>Create Another Private Flat</label>
                 <input
                   type="text"
                   placeholder="e.g., Colaba Room 30"
                   value={newFlatName}
                   onChange={(e) => setNewFlatName(e.target.value)}
                   required
+                  style={{ marginBottom: '8px' }}
                 />
-              </div>
-              <button type="submit" className="submit-btn" disabled={submitting}>
-                Create New Flat
-              </button>
-            </form>
-
-            <form onSubmit={handleJoinByCode} style={{ marginTop: '14px' }}>
-              <div className="form-group">
-                <label>Join Existing Flat via 6-Character Invite Code</label>
                 <input
-                  type="text"
-                  placeholder="e.g., A1B2C3"
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value)}
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  placeholder="Set 4-digit PIN"
+                  value={newFlatPin}
+                  onChange={(e) => setNewFlatPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
                   required
                 />
               </div>
-              <button type="submit" className="submit-btn" style={{ background: '#0f172a' }}>
-                Switch to Flat by Code
+              <button type="submit" className="submit-btn" disabled={submitting}>
+                Create New Private Flat
               </button>
             </form>
           </div>
